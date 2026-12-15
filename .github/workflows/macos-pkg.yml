@@ -1,0 +1,47 @@
+name: Build macOS Apple Silicon Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  macos-arm64-pkg:
+    name: macOS Apple Silicon (.pkg)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.94+ (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-cargo-
+
+      - name: Run unit tests
+        run: cargo test --features openh264,entra-auth
+
+      - name: Build Apple Silicon .app and .pkg installer
+        run: |
+          chmod +x scripts/macos-app.sh
+          ./scripts/macos-app.sh
+
+      - name: Upload macOS .pkg installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxRDP-macos-arm64-pkg
+          path: dist/LinuxRDP-*-arm64.pkg
+          if-no-files-found: error

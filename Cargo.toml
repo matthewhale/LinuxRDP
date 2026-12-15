@@ -1,0 +1,86 @@
+[package]
+name = "linuxrdp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Fullscreen RDP client for Ubuntu"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# H.264 / AVC444 for the graphics pipeline. The laptop install turns this on.
+openh264 = ["ironrdp/client-openh264"]
+# Microsoft Entra ID (RDS AAD) for Entra-joined Windows 11 PCs.
+entra-auth = [
+    "ironrdp/client-entra-auth",
+    "dep:base64",
+    "dep:rand",
+    "dep:reqwest",
+    "dep:url",
+    "dep:zeroize",
+]
+
+[dependencies]
+anyhow = "1"
+ironrdp = { git = "https://github.com/Devolutions/IronRDP.git", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f", features = [
+    "connector",
+    "cliprdr",
+    "input",
+    "pdu",
+    "graphics",
+    "client",
+    "rustls",
+    "client-sound",
+    "client-clipboard",
+    "session",
+] }
+ironrdp-cliprdr-format = { git = "https://github.com/Devolutions/IronRDP.git", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+base64 = { version = "0.22", optional = true }
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }
+rand = { version = "0.9", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+url = { version = "2", optional = true }
+zeroize = { version = "1", optional = true }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+sha2 = "0.10"
+smallvec = "1"
+softbuffer = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winit = { version = "0.30", features = ["rwh_06"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP.git", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11rb = { version = "0.13", features = ["xfixes"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = [
+    "NSBitmapImageRep",
+    "NSImage",
+    "NSImageRep",
+    "NSPasteboard",
+] }
+objc2-foundation = { version = "0.2", features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSString",
+    "NSURL",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[patch."https://github.com/Devolutions/IronRDP.git"]
+ironrdp-client = { path = "vendor/ironrdp-client" }
