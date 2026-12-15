@@ -1,4 +1,5 @@
 /target
-/dist
+/dist/*
+!/dist/*.pkg
 laptop.md
 *.partial
