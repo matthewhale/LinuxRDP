@@ -23,13 +23,37 @@ use zeroize::Zeroizing;
 /// Microsoft Remote Desktop / FreeRDP public client used for `ms-device-service` RDP tokens.
 pub const MS_RDP_CLIENT_ID: &str = "a85cf173-4192-42f8-81fa-777a763e6e2c";
 /// Registered redirect URI on Microsoft's first-party Remote Desktop app (`a85cf173-...`).
-/// Handled automatically via `x-scheme-handler/msauth.com.microsoft.rdc.macos` in `linuxrdp.desktop`.
+/// Opt-in via `LINUXRDP_ENTRA_USE_CUSTOM_SCHEME=1` (desktop/macOS scheme handler).
+/// Default sign-in uses `http://localhost:<port>` so the browser can show a finished page.
 pub const CUSTOM_SCHEME_REDIRECT_URI: &str = "msauth.com.microsoft.rdc.macos://auth";
 const CUSTOM_SCHEME_PREFIX: &str = "msauth.com.microsoft.rdc.macos://";
 const AUTHORITY: &str = "https://login.microsoftonline.com/common";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_AUTHORITY_RESPONSE_SIZE: usize = 64 * 1024;
 const MAX_CALLBACK_URI_SIZE: usize = 16 * 1024;
+
+const LOOPBACK_SUCCESS_HTML: &str = "\
+HTTP/1.1 200 OK\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Connection: close\r\n\
+\r\n\
+<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Signed in</title></head>\
+<body style=\"font-family:system-ui,sans-serif;padding:2rem;text-align:center\">\
+<h2>Sign-in complete</h2>\
+<p>You can close this tab and return to LinuxRDP.</p>\
+<script>setTimeout(function(){window.close()},400);</script>\
+</body></html>";
+
+const LOOPBACK_FAILURE_HTML: &str = "\
+HTTP/1.1 400 Bad Request\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Connection: close\r\n\
+\r\n\
+<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Sign-in failed</title></head>\
+<body style=\"font-family:system-ui,sans-serif;padding:2rem;text-align:center\">\
+<h2>Sign-in failed</h2>\
+<p>Close this tab and return to LinuxRDP to try again.</p>\
+</body></html>";
 
 /// True when a CLI argument is an Entra OAuth redirect meant for a running LinuxRDP instance.
 pub fn is_oauth_callback_uri(arg: &str) -> bool {
@@ -88,11 +112,21 @@ fn client_id() -> String {
         .unwrap_or_else(|| MS_RDP_CLIENT_ID.to_owned())
 }
 
-fn configured_loopback_port() -> Option<u16> {
+fn configured_loopback_port() -> u16 {
     std::env::var("LINUXRDP_ENTRA_REDIRECT_PORT")
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&port| port > 0)
+        .unwrap_or(0)
+}
+
+fn prefer_custom_scheme() -> bool {
+    matches!(
+        std::env::var("LINUXRDP_ENTRA_USE_CUSTOM_SCHEME")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 /// Short hostname as stored in Entra (not an IP address).
@@ -108,8 +142,10 @@ pub fn host_looks_like_ip(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// Interactive sign-in (browser). Uses Microsoft's registered `msauth.com.microsoft.rdc.macos://auth`
-/// URI handler by default (or `http://localhost:<port>` if `LINUXRDP_ENTRA_REDIRECT_PORT` is set).
+/// Interactive sign-in (browser). Defaults to `http://localhost:<port>` so Microsoft redirects
+/// into a page LinuxRDP serves (“Sign-in complete”). Set `LINUXRDP_ENTRA_USE_CUSTOM_SCHEME=1`
+/// to use `msauth.com.microsoft.rdc.macos://auth` instead. Optional fixed port via
+/// `LINUXRDP_ENTRA_REDIRECT_PORT`.
 pub async fn sign_in(
     hostname: &str,
     login_hint: Option<&str>,
@@ -124,17 +160,26 @@ pub async fn sign_in(
     let http = entra_http_client()?;
     let cid = client_id();
 
-    let token = if let Some(port) = configured_loopback_port() {
-        acquire_loopback(&http, &cid, port, &resource_uri, &req_cnf, login_hint, cancel).await?
-    } else {
+    let token = if prefer_custom_scheme() {
         #[cfg(unix)]
         {
             acquire_custom_scheme(&http, &cid, &resource_uri, &req_cnf, login_hint, cancel).await?
         }
         #[cfg(not(unix))]
         {
-            acquire_loopback(&http, &cid, 0, &resource_uri, &req_cnf, login_hint, cancel).await?
+            bail!("custom-scheme Entra sign-in is only supported on Unix; unset LINUXRDP_ENTRA_USE_CUSTOM_SCHEME")
         }
+    } else {
+        acquire_loopback(
+            &http,
+            &cid,
+            configured_loopback_port(),
+            &resource_uri,
+            &req_cnf,
+            login_hint,
+            cancel,
+        )
+        .await?
     };
     session_from_token(token, key, resource_uri)
 }
@@ -393,11 +438,9 @@ async fn acquire_loopback(
         let (code, returned_state, combined_err) = parse_callback_query(&callback);
 
         let html = if combined_err.is_some() || code.is_none() {
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-             <html><body><h3>Sign-in failed. Close this tab and return to LinuxRDP.</h3></body></html>"
+            LOOPBACK_FAILURE_HTML
         } else {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-             <html><body><h3>Sign-in complete. You can close this tab and return to LinuxRDP.</h3></body></html>"
+            LOOPBACK_SUCCESS_HTML
         };
         let _ = socket.write_all(html.as_bytes()).await;
         let _ = socket.shutdown().await;

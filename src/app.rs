@@ -15,7 +15,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::clipboard_hub::ClipboardHub;
-use crate::display::{self, DisplaySettings, HostResizeMode, ViewAspect};
+use crate::display::{self, DisplaySettings, HostResizeMode, QualityPreset, ViewAspect};
 use crate::draw::{self, Canvas, fit_text, text_width, wrap_lines};
 use crate::grab::{Grab, WindowFocus};
 use crate::keys::{self, Chord, Mods};
@@ -158,6 +158,9 @@ struct DisplayPanelLayout {
     host_fixed: Rect,
     aspect_letterbox: Rect,
     aspect_fill: Rect,
+    quality_label_y: i32,
+    quality: Vec<(QualityPreset, &'static str, Rect)>,
+    quality_hint_y: i32,
     apply: Rect,
     close: Rect,
     error_y: i32,
@@ -252,6 +255,7 @@ enum Hit {
     DisplayHostFixed,
     DisplayAspectLetterbox,
     DisplayAspectFill,
+    DisplayQuality(QualityPreset),
     FormDisplay,
 }
 
@@ -439,6 +443,7 @@ impl Pane {
             height,
             host_resize: self.display_draft.host_resize,
             view_aspect: self.display_draft.view_aspect,
+            quality: self.display_draft.quality,
         }
         .clamped())
     }
@@ -453,13 +458,34 @@ impl Pane {
             }
         };
         self.display_error.clear();
+        let previous_quality = if self.display_for_form {
+            self.form.display.quality
+        } else {
+            self.sessions
+                .get(self.active)
+                .map(|session| session.display.quality)
+                .unwrap_or(self.display_draft.quality)
+        };
+        let quality_changed = previous_quality != settings.quality;
         self.display_draft = settings;
         if self.display_for_form {
             self.form.display = settings;
             if let Some(snapshot) = self.form.saved_snapshot.as_mut() {
                 snapshot.display = settings;
             }
-        } else if let Some(session) = self.sessions.get_mut(self.active) {
+            self.display_for_form = false;
+            self.display_open = false;
+            self.chrome_keys = false;
+            self.request_redraw();
+            return;
+        }
+        let should_reconnect = quality_changed
+            && self
+                .sessions
+                .get(self.active)
+                .is_some_and(|session| session.connected || session.handshake_started.is_some());
+        let mut bookmarked = None;
+        if let Some(session) = self.sessions.get_mut(self.active) {
             session.display = settings;
             session.saved.display = settings;
             session.last_resize = None;
@@ -468,11 +494,27 @@ impl Pane {
                     snapshot.display = settings;
                 }
             }
-            self.schedule_resize();
+            bookmarked = Some(session.saved.clone());
+        }
+        if let Some(saved) = bookmarked {
+            if self
+                .store
+                .connections()
+                .iter()
+                .any(|entry| crate::store::same_connection(entry, &saved))
+            {
+                self.store.remember(saved);
+                self.pending.push(PaneAction::StoreChanged);
+            }
         }
         self.display_for_form = false;
         self.display_open = false;
         self.chrome_keys = false;
+        if should_reconnect {
+            self.reconnect_active();
+        } else {
+            self.schedule_resize();
+        }
         self.request_redraw();
     }
 
@@ -2315,7 +2357,7 @@ impl Pane {
         let pad = self.p(20);
         let bh = self.button_h();
         let card_w = (size.width as i32 - self.p(40)).clamp(self.p(560), self.p(820));
-        let card_h = (size.height as i32 - self.p(40)).clamp(self.p(480), self.p(620));
+        let card_h = (size.height as i32 - self.p(40)).clamp(self.p(560), self.p(720));
         let card = Rect {
             x: (size.width as i32 - card_w) / 2,
             y: (size.height as i32 - card_h) / 2,
@@ -2397,6 +2439,31 @@ impl Pane {
             h: row_h,
         };
         ry += row_h + self.p(16);
+        let quality_label_y = ry;
+        ry += glyph + self.p(8);
+        px = x0;
+        let mut quality = Vec::with_capacity(display::QUALITY_PRESETS.len());
+        for &(label, preset) in display::QUALITY_PRESETS {
+            let w = self.button_w(label);
+            if px > x0 && px + w > x0 + inner_w {
+                px = x0;
+                ry += bh + gap;
+            }
+            quality.push((
+                preset,
+                label,
+                Rect {
+                    x: px,
+                    y: ry,
+                    w,
+                    h: bh,
+                },
+            ));
+            px += w + gap;
+        }
+        ry += bh + self.p(8);
+        let quality_hint_y = ry;
+        ry += glyph + self.p(16);
         let apply_w = self.button_w("Apply");
         let close_w = self.button_w("Close");
         let apply = Rect {
@@ -2424,6 +2491,9 @@ impl Pane {
             host_fixed,
             aspect_letterbox,
             aspect_fill,
+            quality_label_y,
+            quality,
+            quality_hint_y,
             apply,
             close,
             error_y,
@@ -2518,6 +2588,26 @@ impl Pane {
             draw::TEXT,
             font,
         );
+        canvas.text(x0, layout.quality_label_y, "Quality", draw::MUTED, font);
+        for &(preset, label, rect) in &layout.quality {
+            let fill = if preset == self.display_draft.quality {
+                draw::ACCENT
+            } else {
+                draw::FIELD
+            };
+            self.paint_button(canvas, rect, label, fill);
+        }
+        canvas.text(
+            x0,
+            layout.quality_hint_y,
+            &fit_text(
+                "Best / High reduce pixelation on video; Auto adapts to the link. Quality changes reconnect.",
+                inner_w,
+                font,
+            ),
+            draw::MUTED,
+            font,
+        );
         self.paint_button(canvas, layout.apply, "Apply", draw::ACCENT);
         self.paint_button(canvas, layout.close, "Close", draw::PANEL);
         if !self.display_error.is_empty() {
@@ -2554,6 +2644,11 @@ impl Pane {
         }
         if layout.aspect_fill.contains(x, y) {
             return Hit::DisplayAspectFill;
+        }
+        for &(preset, _, rect) in &layout.quality {
+            if rect.contains(x, y) {
+                return Hit::DisplayQuality(preset);
+            }
         }
         if layout.apply.contains(x, y) {
             return Hit::DisplayApply;
@@ -2767,6 +2862,10 @@ impl Pane {
             }
             Hit::DisplayAspectFill => {
                 self.display_draft.view_aspect = ViewAspect::Fill;
+                self.request_redraw();
+            }
+            Hit::DisplayQuality(preset) => {
+                self.display_draft.quality = preset;
                 self.request_redraw();
             }
             Hit::NewEntry => {
