@@ -3,7 +3,7 @@
 use std::error::Error as StdError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -1622,7 +1622,14 @@ impl Pane {
                     };
                     session.failed = true;
                 }
-                self.sync_grab();
+                // Sleep/network drops often end the session while we're still fullscreen with a
+                // keyboard inhibitor — hand control back to the host desktop immediately.
+                if index == self.active {
+                    self.release_to_ubuntu();
+                } else {
+                    self.sync_grab();
+                }
+                self.apply_mode();
             }
             ironrdp::client::rdp::RdpOutputEvent::AutoReconnecting {
                 attempt,
@@ -3351,6 +3358,9 @@ pub struct App {
     focus: WindowFocus,
     rctrl_held: bool,
     rctrl_used: bool,
+    /// Wall clock + monotonic pair used to detect suspend/resume (Instant freezes in sleep).
+    last_wall: SystemTime,
+    last_mono: Instant,
 }
 
 impl App {
@@ -3370,6 +3380,34 @@ impl App {
             focus: WindowFocus::new(),
             rctrl_held: false,
             rctrl_used: false,
+            last_wall: SystemTime::now(),
+            last_mono: Instant::now(),
+        }
+    }
+
+    /// After suspend, Wayland shortcut inhibitors and fullscreen often leave the desktop
+    /// feeling locked (keys go to a dead/zombie RDP session). Release host control.
+    fn recover_after_suspend(&mut self) {
+        tracing::warn!("suspend/resume detected; releasing keyboard grab and fullscreen");
+        self.rctrl_held = false;
+        self.rctrl_used = false;
+        for pane in &mut self.panes {
+            pane.grab.force_reset();
+            pane.release_to_ubuntu();
+            pane.apply_mode();
+        }
+    }
+
+    fn poll_suspend_resume(&mut self) {
+        let wall = SystemTime::now();
+        let mono = Instant::now();
+        let wall_delta = wall.duration_since(self.last_wall).unwrap_or_default();
+        let mono_delta = mono.saturating_duration_since(self.last_mono);
+        self.last_wall = wall;
+        self.last_mono = mono;
+        // During suspend Instant does not advance but SystemTime does.
+        if wall_delta > mono_delta + Duration::from_secs(2) {
+            self.recover_after_suspend();
         }
     }
 
@@ -3721,6 +3759,7 @@ impl ApplicationHandler<SessionEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_suspend_resume();
         let closing: Vec<usize> = self
             .panes
             .iter()
@@ -3742,6 +3781,9 @@ impl ApplicationHandler<SessionEvent> for App {
         {
             wake = Some(now + Duration::from_millis(250));
         }
+        // Wake periodically so suspend/resume can be detected even while idle.
+        let suspend_poll = now + Duration::from_secs(2);
+        wake = Some(wake.map_or(suspend_poll, |t| t.min(suspend_poll)));
         for pane in &mut self.panes {
             if let Some(due) = pane.tick(now) {
                 wake = Some(wake.map_or(due, |t| t.min(due)));

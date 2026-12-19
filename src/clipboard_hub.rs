@@ -7,7 +7,7 @@
 //! 2. Host OS (Ubuntu Wayland/X11 or macOS Finder) <-> RDP file, folder, text, and PNG image
 //!    copy/paste.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -119,6 +119,11 @@ struct HubState {
     file_streams: HashMap<u32, PendingFileStream>,
     format_fetch: Option<PendingFormatFetch>,
     staging_in_flight: Option<(u64, Vec<OsPasteRequest>)>,
+    /// Outstanding FileGroupDescriptorW fetches, oldest first, so stale responses
+    /// from a superseded copy are not applied to a newer generation.
+    pending_file_list_fetches: VecDeque<(u64, u64)>,
+    /// Generation last advertised on the host OS clipboard by this hub.
+    os_offer_generation: Option<u64>,
 }
 
 struct HubInner {
@@ -160,6 +165,8 @@ impl ClipboardHub {
                 file_streams: HashMap::new(),
                 format_fetch: None,
                 staging_in_flight: None,
+                pending_file_list_fetches: VecDeque::new(),
+                os_offer_generation: None,
             }),
             os,
             local_reader_tx,
@@ -556,6 +563,11 @@ impl ClipboardHub {
                 cache: HashMap::new(),
             };
             state.staging_in_flight = None;
+            if file_group_id.is_some() {
+                state
+                    .pending_file_list_fetches
+                    .push_back((session_id, generation));
+            }
             generation
         };
 
@@ -583,6 +595,8 @@ impl ClipboardHub {
                 if !mimes.is_empty() {
                     if let Err(error) = os.offer(&mimes, generation) {
                         tracing::warn!(%error, "Could not advertise remote text/image on OS clipboard");
+                    } else {
+                        self.lock().os_offer_generation = Some(generation);
                     }
                 }
             } else {
@@ -615,6 +629,18 @@ impl ClipboardHub {
     ) {
         let (generation, total_bytes) = {
             let mut state = self.lock();
+            let Some(fetch_idx) = state
+                .pending_file_list_fetches
+                .iter()
+                .position(|(sid, _)| *sid == session_id)
+            else {
+                tracing::debug!(session_id, "Ignoring file list with no matching fetch");
+                return;
+            };
+            let (_, fetch_generation) = state
+                .pending_file_list_fetches
+                .remove(fetch_idx)
+                .expect("pending file list fetch");
             let Owner::Remote {
                 session_id: owner_id,
                 generation,
@@ -625,7 +651,13 @@ impl ClipboardHub {
             else {
                 return;
             };
-            if *owner_id != session_id {
+            if *owner_id != session_id || *generation != fetch_generation {
+                tracing::debug!(
+                    session_id,
+                    fetch_generation,
+                    owner_generation = *generation,
+                    "Ignoring stale remote file list"
+                );
                 return;
             }
             *stored_files = files.to_vec();
@@ -656,6 +688,8 @@ impl ClipboardHub {
                 let mimes = vec![MIME_GNOME_FILES.to_owned(), MIME_URI_LIST.to_owned()];
                 if let Err(error) = os.offer(&mimes, generation) {
                     tracing::warn!(%error, "Could not advertise remote files on Linux clipboard");
+                } else {
+                    self.lock().os_offer_generation = Some(generation);
                 }
             } else if !files.is_empty() && total_bytes <= MAC_EAGER_STAGE_MAX_BYTES {
                 let hub = self.clone();
@@ -697,10 +731,12 @@ impl ClipboardHub {
                     generation,
                     cache,
                     ..
-                } if *source != target_session => {
+                } => {
                     if let Some(cached) = cache.get(&format) {
                         Action::Reply(FormatDataResponse::new_data(cached.clone()).into_owned())
                     } else {
+                        // Includes source == target so a stolen Windows clipboard can still
+                        // round-trip format data through the original session.
                         Action::FetchFromRemote {
                             source: *source,
                             generation: *generation,
@@ -780,6 +816,25 @@ impl ClipboardHub {
     fn on_format_data_response(&self, source_session: u64, response: FormatDataResponse<'_>) {
         let raw_data = (!response.is_error() && response.data().len() <= MAX_OS_CLIPBOARD_BYTES)
             .then(|| response.data().to_vec());
+
+        // FileGroupDescriptorW failures are delivered here instead of on_remote_file_list.
+        {
+            let mut state = self.lock();
+            if let Some(idx) = state
+                .pending_file_list_fetches
+                .iter()
+                .position(|(sid, _)| *sid == source_session)
+            {
+                if response.is_error() {
+                    let (session_id, generation) = state
+                        .pending_file_list_fetches
+                        .remove(idx)
+                        .expect("pending file list fetch");
+                    tracing::warn!(session_id, generation, "Remote file list fetch failed");
+                    return;
+                }
+            }
+        }
 
         let pending = {
             let mut state = self.lock();
@@ -868,6 +923,8 @@ impl ClipboardHub {
                 source_session: u64,
                 forwarded: FileContentsRequest,
             },
+            /// Paste target asked past EOF; answer with an empty RANGE payload (protocol-legal).
+            EmptyRange,
             ReadLocal(LocalReadJob),
             Error,
         }
@@ -880,29 +937,42 @@ impl ClipboardHub {
                     clip_data_id,
                     files,
                     ..
-                } if source_session != target_session
-                    && (request.index as usize) < files.len() =>
-                {
-                    let hub_stream_id = state.next_stream_id;
-                    state.next_stream_id = state.next_stream_id.wrapping_add(1).max(1);
-                    state.file_streams.insert(
-                        hub_stream_id,
-                        PendingFileStream::ForwardToSession {
-                            target_session,
-                            target_stream_id: request.stream_id,
-                        },
-                    );
-                    let forwarded = FileContentsRequest {
-                        stream_id: hub_stream_id,
-                        index: request.index,
-                        flags: request.flags,
-                        position: request.position,
-                        requested_size: request.requested_size,
-                        data_id: clip_data_id,
-                    };
-                    Dispatch::Forward {
-                        source_session,
-                        forwarded,
+                } if (request.index as usize) < files.len() => {
+                    // Allow source_session == target_session so Explorer paste still works
+                    // if the RDP client accidentally became the Windows clipboard owner.
+                    // Windows paste clients often send fixed-size RANGE chunks that overshoot
+                    // EOF. IronRDP rejects those on the download path (`request_file_contents`),
+                    // so clamp to the known FileDescriptor size before bridging to the source.
+                    let target_stream_id = request.stream_id;
+                    match clamp_range_request(request, &files) {
+                        ClampOutcome::EmptyRange => Dispatch::EmptyRange,
+                        outcome => {
+                            let clamped = match outcome {
+                                ClampOutcome::Forward(req) | ClampOutcome::Unchanged(req) => req,
+                                ClampOutcome::EmptyRange => unreachable!(),
+                            };
+                            let hub_stream_id = state.next_stream_id;
+                            state.next_stream_id = state.next_stream_id.wrapping_add(1).max(1);
+                            state.file_streams.insert(
+                                hub_stream_id,
+                                PendingFileStream::ForwardToSession {
+                                    target_session,
+                                    target_stream_id,
+                                },
+                            );
+                            let forwarded = FileContentsRequest {
+                                stream_id: hub_stream_id,
+                                index: clamped.index,
+                                flags: clamped.flags,
+                                position: clamped.position,
+                                requested_size: clamped.requested_size,
+                                data_id: clip_data_id,
+                            };
+                            Dispatch::Forward {
+                                source_session,
+                                forwarded,
+                            }
+                        }
                     }
                 }
                 Owner::Local {
@@ -933,6 +1003,14 @@ impl ClipboardHub {
                 self.send_to(
                     source_session,
                     ClipboardMessage::SendFileContentsRequest(forwarded),
+                );
+            }
+            Dispatch::EmptyRange => {
+                self.send_to(
+                    target_session,
+                    ClipboardMessage::SendFileContentsResponse(
+                        FileContentsResponse::new_data_response(req_stream_id, Vec::new()),
+                    ),
                 );
             }
             Dispatch::ReadLocal(job) => {
@@ -1020,6 +1098,14 @@ impl ClipboardHub {
             Vec::new()
         };
 
+        // Ignore echoes of files we ourselves staged for delayed rendering. Treating those
+        // as a fresh local copy re-advertises onto the source RDP session and breaks
+        // Explorer-to-Explorer paste on the remote PC.
+        if !local_paths.is_empty() && local_paths.iter().all(|path| is_hub_staging_path(path)) {
+            tracing::debug!("Ignoring OS clipboard echo of LinuxRDP staged files");
+            return;
+        }
+
         let (files, descriptors) = if !local_paths.is_empty() {
             collect_local_file_descriptors(&local_paths)
         } else {
@@ -1032,6 +1118,17 @@ impl ClipboardHub {
 
         {
             let mut state = self.lock();
+            // A delayed TARGETS read can complete after a remote copy and look like a local
+            // change. Don't let that steal a live remote file clipboard.
+            if matches!(state.owner, Owner::Remote { .. })
+                && descriptors.is_empty()
+                && !has_text
+                && !has_png
+                && state.os_offer_generation.is_some()
+            {
+                tracing::debug!("Ignoring OS clipboard change while remote files are offered");
+                return;
+            }
             state.generation = state.generation.wrapping_add(1);
             let generation = state.generation;
             state.owner = Owner::Local {
@@ -1042,6 +1139,7 @@ impl ClipboardHub {
                 descriptors,
             };
             state.staging_in_flight = None;
+            state.os_offer_generation = None;
         }
 
         self.broadcast_current_owner(None);
@@ -1747,6 +1845,11 @@ fn sanitize_descriptor_path(desc: &FileDescriptor) -> Option<PathBuf> {
     Some(out)
 }
 
+fn is_hub_staging_path(path: &Path) -> bool {
+    let root = staging_root_dir();
+    path.starts_with(&root)
+}
+
 fn staging_root_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -1786,6 +1889,49 @@ fn cleanup_old_staging_dirs() {
             }
         }
     }
+}
+
+enum ClampOutcome {
+    /// RANGE was shrunk so position+size stays within FileDescriptor.file_size.
+    Forward(FileContentsRequest),
+    /// position is already at/past EOF — answer with empty data, do not forward.
+    EmptyRange,
+    /// SIZE request, unknown size, or already in bounds.
+    Unchanged(FileContentsRequest),
+}
+
+fn clamp_range_request(request: FileContentsRequest, files: &[FileDescriptor]) -> ClampOutcome {
+    if !request.flags.contains(FileContentsFlags::RANGE) {
+        return ClampOutcome::Unchanged(request);
+    }
+    let Ok(idx) = usize::try_from(request.index) else {
+        return ClampOutcome::Unchanged(request);
+    };
+    let Some(file_size) = files.get(idx).and_then(|f| f.file_size) else {
+        return ClampOutcome::Unchanged(request);
+    };
+    if request.position >= file_size {
+        return ClampOutcome::EmptyRange;
+    }
+    let remaining = file_size - request.position;
+    let want = u64::from(request.requested_size).min(remaining);
+    if want == 0 {
+        return ClampOutcome::EmptyRange;
+    }
+    if want == u64::from(request.requested_size) {
+        return ClampOutcome::Unchanged(request);
+    }
+    tracing::debug!(
+        position = request.position,
+        requested = request.requested_size,
+        file_size,
+        clamped = want,
+        "Clamping oversize CLIPRDR RANGE request for RDP-to-RDP bridge"
+    );
+    ClampOutcome::Forward(FileContentsRequest {
+        requested_size: want as u32,
+        ..request
+    })
 }
 
 #[cfg(test)]
@@ -1859,5 +2005,51 @@ mod tests {
             sanitize_descriptor_path(&ok),
             Some(PathBuf::from("Folder").join("Sub").join("notes.txt"))
         );
+    }
+
+    #[test]
+    fn clamps_overshooting_range_requests_to_file_size() {
+        let files = vec![FileDescriptor::new("big.bin").with_file_size(100)];
+        let overshoot = FileContentsRequest {
+            stream_id: 1,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 80,
+            requested_size: 64, // would end at 144 > 100
+            data_id: None,
+        };
+        match clamp_range_request(overshoot, &files) {
+            ClampOutcome::Forward(req) => {
+                assert_eq!(req.position, 80);
+                assert_eq!(req.requested_size, 20);
+            }
+            _ => panic!("expected Forward clamp"),
+        }
+
+        let past_eof = FileContentsRequest {
+            stream_id: 2,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 100,
+            requested_size: 16,
+            data_id: None,
+        };
+        assert!(matches!(
+            clamp_range_request(past_eof, &files),
+            ClampOutcome::EmptyRange
+        ));
+
+        let size_req = FileContentsRequest {
+            stream_id: 3,
+            index: 0,
+            flags: FileContentsFlags::SIZE,
+            position: 0,
+            requested_size: 8,
+            data_id: None,
+        };
+        assert!(matches!(
+            clamp_range_request(size_req, &files),
+            ClampOutcome::Unchanged(_)
+        ));
     }
 }

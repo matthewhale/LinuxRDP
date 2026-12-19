@@ -129,6 +129,13 @@ mod platform {
             }
         }
 
+        /// Drop compositor grab state entirely (needed after suspend/resume when inhibitors go stale).
+        pub fn force_reset(&mut self) {
+            self.release();
+            self.wayland = None;
+            self.x11 = None;
+        }
+
         pub fn pump(&mut self) {
             if let Some(wl) = &mut self.wayland {
                 let WaylandGrab { queue, state, .. } = wl;
@@ -617,6 +624,8 @@ mod platform {
         }
 
         pub fn set(&mut self, _window: &Window, _on: bool) {}
+
+        pub fn force_reset(&mut self) {}
 
         pub fn pump(&mut self) {}
     }

@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironrdp::client::config::{ClipboardType, Config, ConfigBuilder, Destination};
 use ironrdp::client::output_channel::output_channel;
@@ -157,6 +157,9 @@ async fn build_config(
         .with_sound(true)
         .with_audio_capture(true)
         .with_clipboard(ClipboardType::Enable)
+        // Keep the TCP path warm so a laptop sleep/dead route fails the session instead of
+        // leaving a fullscreen zombie with the keyboard inhibitor still held.
+        .with_input_keepalive_interval(Duration::from_secs(30))
         .with_client_name(client_name())
         .with_client_build(client_build())
         .with_client_dir("C:\\Windows\\System32\\mstscax.dll")
