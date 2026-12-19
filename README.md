@@ -47,7 +47,7 @@ LinuxRDP also builds natively for **Apple Silicon (`aarch64-apple-darwin`)** as 
 
 - Native macOS Keychain password storage
 - Bidirectional `NSPasteboard` clipboard support (Finder files & folders, UTF-8 text, PNG/TIFF images)
-- Custom `msauth.com.microsoft.rdc.macos` URL scheme registration for Entra ID sign-in
+- Entra ID browser sign-in via `http://localhost` loopback (optional custom `msauth://` scheme)
 - H.264 / AVC444 graphics (`openh264`) and audio redirection
 
 ### Installing from the `.pkg`

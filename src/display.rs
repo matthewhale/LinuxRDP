@@ -46,6 +46,46 @@ pub enum ViewAspect {
     Fill,
 }
 
+/// Network / encode quality hint advertised to Windows as RDP connection type.
+///
+/// There is no client-side Mbps encoder cap; these tiers map to IronRDP
+/// `ConnectionType` values that steer Windows H.264 rate control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    /// Windows adapts after bandwidth detection (`Autodetect`).
+    #[default]
+    Auto,
+    /// Highest quality hint for LAN / local use (`Lan`).
+    Best,
+    /// High-bandwidth broadband class (`BroadbandHigh`).
+    High,
+    /// Typical WAN / VPN class (`Wan`).
+    Balanced,
+    /// Conserve bandwidth (`BroadbandLow`).
+    Low,
+}
+
+pub const QUALITY_PRESETS: &[(&str, QualityPreset)] = &[
+    ("Auto", QualityPreset::Auto),
+    ("Best", QualityPreset::Best),
+    ("High", QualityPreset::High),
+    ("Balanced", QualityPreset::Balanced),
+    ("Low", QualityPreset::Low),
+];
+
+impl QualityPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Best => "Best",
+            Self::High => "High",
+            Self::Balanced => "Balanced",
+            Self::Low => "Low",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplaySettings {
     pub width: u16,
@@ -54,6 +94,8 @@ pub struct DisplaySettings {
     pub host_resize: HostResizeMode,
     #[serde(default)]
     pub view_aspect: ViewAspect,
+    #[serde(default)]
+    pub quality: QualityPreset,
 }
 
 impl Default for DisplaySettings {
@@ -63,6 +105,7 @@ impl Default for DisplaySettings {
             height: default_height(),
             host_resize: HostResizeMode::default(),
             view_aspect: ViewAspect::default(),
+            quality: QualityPreset::default(),
         }
     }
 }
@@ -96,7 +139,7 @@ impl DisplaySettings {
             ViewAspect::Letterbox => "boxed",
             ViewAspect::Fill => "fill",
         };
-        format!("{w} x {h} ({mode}, {aspect})")
+        format!("{w} x {h} ({mode}, {aspect}, {})", self.quality.label())
     }
 }
 
@@ -197,5 +240,28 @@ mod tests {
         assert_eq!(vp.h, 1080);
         assert_eq!(vp.x, 96);
         assert_eq!(vp.y, 0);
+    }
+
+    #[test]
+    fn quality_defaults_to_auto_and_round_trips() {
+        let defaults = DisplaySettings::default();
+        assert_eq!(defaults.quality, QualityPreset::Auto);
+        assert!(defaults.label().contains("Auto"));
+
+        let legacy = serde_json::json!({
+            "width": 2560,
+            "height": 1440
+        });
+        let parsed: DisplaySettings = serde_json::from_value(legacy).expect("legacy display json");
+        assert_eq!(parsed.quality, QualityPreset::Auto);
+        assert_eq!(parsed.resolution(), (2560, 1440));
+
+        let mut best = DisplaySettings::default();
+        best.quality = QualityPreset::Best;
+        let encoded = serde_json::to_value(best).expect("encode");
+        assert_eq!(encoded["quality"], "best");
+        let decoded: DisplaySettings = serde_json::from_value(encoded).expect("decode");
+        assert_eq!(decoded.quality, QualityPreset::Best);
+        assert!(decoded.label().contains("Best"));
     }
 }

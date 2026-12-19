@@ -12,7 +12,7 @@ use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use winit::event_loop::EventLoopProxy;
 
 use crate::clipboard_hub::ClipboardHub;
-use crate::display::DisplaySettings;
+use crate::display::{DisplaySettings, QualityPreset};
 use crate::keys::Database;
 use crate::store::{SavedConnection, Store};
 
@@ -141,17 +141,15 @@ async fn build_config(
 ) -> anyhow::Result<Config> {
     let host_key = saved.host.clone();
     let destination = Destination::new(saved.host.trim()).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let quality = saved.display.quality;
     let mut builder = ConfigBuilder::new()
         .with_destination(destination)
         .with_desktop_width(desktop.0.max(640))
         .with_desktop_height(desktop.1.max(480))
         .with_desktop_scale_factor(rdp_scale(scale))
-        .with_connection_type(ironrdp::pdu::gcc::ConnectionType::Autodetect)
-        .with_performance_flags(
-            ironrdp::pdu::rdp::client_info::PerformanceFlags::ENABLE_FONT_SMOOTHING
-                | ironrdp::pdu::rdp::client_info::PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
-                | ironrdp::pdu::rdp::client_info::PerformanceFlags::DISABLE_MENUANIMATIONS,
-        )
+        .with_connection_type(quality_connection_type(quality))
+        .with_lossy_compression(quality_lossy_compression(quality))
+        .with_performance_flags(quality_performance_flags(quality))
         .with_drawing_orders(false)
         .with_graphics_pipeline(true)
         .with_egfx_persistent_cache(ironrdp::client::egfx_cache::default_cache_path())
@@ -304,6 +302,40 @@ fn rdp_scale(scale: u32) -> u32 {
         0..=119 => 100,
         120..=159 => 140,
         _ => 180,
+    }
+}
+
+fn quality_connection_type(quality: QualityPreset) -> ironrdp::pdu::gcc::ConnectionType {
+    match quality {
+        QualityPreset::Auto => ironrdp::pdu::gcc::ConnectionType::Autodetect,
+        QualityPreset::Best => ironrdp::pdu::gcc::ConnectionType::Lan,
+        QualityPreset::High => ironrdp::pdu::gcc::ConnectionType::BroadbandHigh,
+        QualityPreset::Balanced => ironrdp::pdu::gcc::ConnectionType::Wan,
+        QualityPreset::Low => ironrdp::pdu::gcc::ConnectionType::BroadbandLow,
+    }
+}
+
+fn quality_lossy_compression(quality: QualityPreset) -> bool {
+    !matches!(quality, QualityPreset::Best)
+}
+
+fn quality_performance_flags(
+    quality: QualityPreset,
+) -> ironrdp::pdu::rdp::client_info::PerformanceFlags {
+    use ironrdp::pdu::rdp::client_info::PerformanceFlags;
+    match quality {
+        QualityPreset::Low => {
+            PerformanceFlags::DISABLE_WALLPAPER
+                | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+                | PerformanceFlags::DISABLE_MENUANIMATIONS
+                | PerformanceFlags::DISABLE_THEMING
+                | PerformanceFlags::DISABLE_CURSOR_SHADOW
+        }
+        _ => {
+            PerformanceFlags::ENABLE_FONT_SMOOTHING
+                | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
+                | PerformanceFlags::DISABLE_MENUANIMATIONS
+        }
     }
 }
 
