@@ -13,7 +13,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::clipboard_hub::ClipboardHub;
 use crate::display::{DisplaySettings, QualityPreset};
-use crate::keys::{self, Database};
+use crate::keys::Database;
 use crate::store::{SavedConnection, Store};
 
 pub enum SessionNotice {
@@ -447,19 +447,6 @@ pub fn send_fast_path(session: &mut Session, operations: impl IntoIterator<Item 
     true
 }
 
-/// Resynchronizes the remote keyboard when a session takes the keys. Returns `false` when the
-/// input queue is full, so the caller tries again.
-pub fn reset_keyboard(session: &mut Session, locks: Option<keys::LockKeys>, held: keys::Mods) -> bool {
-    let Some(input) = &session.input else {
-        return false;
-    };
-    let Ok(permit) = input.try_reserve() else {
-        return false;
-    };
-    permit.send(RdpInputEvent::FastPath(keys::keyboard_reset(&mut session.keys, locks, held)));
-    true
-}
-
 pub fn release_keys(session: &mut Session) {
     let Some(input) = &session.input else {
         return;
@@ -500,6 +487,8 @@ pub fn set_output_suppressed(session: &mut Session, suppressed: bool) {
             session.suppressed = suppressed;
             if suppressed {
                 session.stream_mbps = 0.0;
+            } else {
+                session.connected_at = Some(Instant::now());
             }
         }
     }

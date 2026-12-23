@@ -290,9 +290,6 @@ struct Pane {
     pointer_inside: bool,
     mods: Mods,
     lctrl_held: bool,
-    rctrl_held: bool,
-    /// Session whose remote keyboard is currently in step with this one.
-    keyboard_owner: Option<u64>,
     local_release: bool,
     chrome_keys: bool,
     focused: bool,
@@ -352,8 +349,6 @@ impl Pane {
             pointer_inside: false,
             mods: Mods::default(),
             lctrl_held: false,
-            rctrl_held: false,
-            keyboard_owner: None,
             local_release: false,
             chrome_keys: false,
             focused: true,
@@ -954,7 +949,9 @@ impl Pane {
                 window.set_fullscreen(Some(Fullscreen::Borderless(self.preferred_monitor.clone())));
             }
         }
-        self.sync_keyboard();
+        if let Some(session) = self.sessions.get_mut(self.active) {
+            session::send_fast_path(session, keys::modifier_operations(self.mods));
+        }
         self.sync_grab();
         self.update_bar();
         self.request_redraw();
@@ -1494,6 +1491,7 @@ impl Pane {
             .filter(|(_, session)| {
                 session.connected
                     && !session.failed
+                    && !session.suppressed
                     && session.frame.is_empty()
                     && session
                         .connected_at
@@ -1548,52 +1546,7 @@ impl Pane {
         }
         if let Some(session) = self.sessions.get_mut(self.active) {
             if session.connected {
-                let operations: Vec<_> = operations.into_iter().collect();
-                let only_motion = operations
-                    .iter()
-                    .all(|operation| matches!(operation, ironrdp::input::Operation::MouseMove(_)));
-                if !session::send_fast_path(session, operations) && !only_motion {
-                    // A dropped release would leave the key stuck remotely; resync once there is room.
-                    self.keyboard_owner = None;
-                }
-            }
-        }
-    }
-
-    /// Modifiers to hold remotely. Right Ctrl is the local window key, so it stays here.
-    fn remote_mods(&self) -> Mods {
-        let mut mods = self.mods;
-        if self.rctrl_held && !self.lctrl_held {
-            mods.ctrl = false;
-        }
-        mods
-    }
-
-    fn keyboard_target(&self) -> Option<u64> {
-        if !self.focused || self.local_release || self.chrome_keys || self.form_open || self.display_open {
-            return None;
-        }
-        self.sessions
-            .get(self.active)
-            .filter(|session| session.connected && !session.failed)
-            .map(|session| session.id)
-    }
-
-    /// Each time a session takes the keyboard (tab or window switch, focus, reconnect), clear any
-    /// stuck keys on the remote PC and match its lock keys to this computer.
-    fn sync_keyboard(&mut self) {
-        let target = self.keyboard_target();
-        if target == self.keyboard_owner {
-            return;
-        }
-        if target.is_none() {
-            self.keyboard_owner = None;
-            return;
-        }
-        let mods = self.remote_mods();
-        if let Some(session) = self.sessions.get_mut(self.active) {
-            if session::reset_keyboard(session, keys::host_lock_keys(), mods) {
-                self.keyboard_owner = target;
+                session::send_fast_path(session, operations);
             }
         }
     }
@@ -1668,9 +1621,6 @@ impl Pane {
                     session.status = "Waiting for remote desktop...".to_owned();
                 } else {
                     session.status.clear();
-                }
-                if index == self.active {
-                    self.keyboard_owner = None;
                 }
                 self.sync_background_suppression();
                 if index == self.active {
@@ -3169,11 +3119,6 @@ impl Pane {
         self.request_redraw();
     }
     fn on_window_event(&mut self, event: WindowEvent, rctrl_held: bool) {
-        self.rctrl_held = rctrl_held;
-        // Resync before any new key is forwarded.
-        if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_)) {
-            self.sync_keyboard();
-        }
         match event {
             WindowEvent::CloseRequested => {
                 self.exit_requested = true;
@@ -3194,10 +3139,8 @@ impl Pane {
                     }
                     self.lctrl_held = false;
                     self.local_release = false;
-                    self.keyboard_owner = None;
                 }
                 self.sync_grab();
-                self.sync_keyboard();
             }
             WindowEvent::CursorLeft { .. } => {
                 self.pointer_inside = false;
@@ -3222,8 +3165,6 @@ impl Pane {
                 {
                     self.on_hit(hit);
                 }
-                // Before the click goes out: a resync afterwards would release the button.
-                self.sync_keyboard();
                 if matches!(hit, Hit::Desktop)
                     && !self.form_open
                     && !self.display_open
@@ -3266,7 +3207,11 @@ impl Pane {
                     logo: state.super_key(),
                 };
                 if !self.local_release {
-                    self.forward_ops(keys::modifier_operations(self.remote_mods()));
+                    let mut remote_mods = self.mods;
+                    if rctrl_held && !self.lctrl_held {
+                        remote_mods.ctrl = false;
+                    }
+                    self.forward_ops(keys::modifier_operations(remote_mods));
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
@@ -3410,15 +3355,10 @@ impl Pane {
     fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.grab.pump();
         self.fail_stale_handshakes();
-        self.sync_keyboard();
         if self.resize_at.is_some_and(|deadline| now >= deadline) {
             self.send_resize();
         }
         let mut wake = self.resize_at;
-        if self.keyboard_target() != self.keyboard_owner {
-            let retry = now + Duration::from_millis(50);
-            wake = Some(wake.map_or(retry, |t| t.min(retry)));
-        }
         let mut redraw_bar = false;
         if (self.tabbed || self.bar_shown) && !self.form_open && !self.display_open {
             if let Some(session) = self.sessions.get_mut(self.active) {
@@ -3445,7 +3385,7 @@ impl Pane {
                     let due = started + HANDSHAKE_TIMEOUT;
                     wake = Some(wake.map_or(due, |t| t.min(due)));
                 }
-            } else if session.connected && !session.failed && session.frame.is_empty() {
+            } else if session.connected && !session.failed && !session.suppressed && session.frame.is_empty() {
                 if let Some(started) = session.connected_at {
                     let due = started + FIRST_FRAME_TIMEOUT;
                     wake = Some(wake.map_or(due, |t| t.min(due)));
@@ -3838,12 +3778,6 @@ impl ApplicationHandler<SessionEvent> for App {
                         }
                         return;
                     }
-                    // Recover cleanly if Right Ctrl was released while focus was moving. This runs
-                    // first so a plain Tab afterwards types Tab instead of switching windows.
-                    if pressed && self.rctrl_held && !self.panes[pane_idx].mods.ctrl {
-                        self.rctrl_held = false;
-                        self.rctrl_used = false;
-                    }
                     if code == KeyCode::Tab && self.rctrl_held {
                         if pressed {
                             self.rctrl_used = true;
@@ -3851,6 +3785,11 @@ impl ApplicationHandler<SessionEvent> for App {
                             self.cycle_window(pane_idx, delta);
                         }
                         return;
+                    }
+                    // Recover cleanly if Right Ctrl was released while another app had focus.
+                    if pressed && self.rctrl_held && !self.panes[pane_idx].mods.ctrl {
+                        self.rctrl_held = false;
+                        self.rctrl_used = false;
                     }
                 }
             }
