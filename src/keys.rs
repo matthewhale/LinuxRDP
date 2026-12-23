@@ -4,6 +4,7 @@
 //! PC/AT set-1 scancodes. Winit's native scancodes are not that on Linux, so the
 //! mapping is by key code. Pause is omitted: the protocol wants four events for it.
 
+use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use winit::event::ElementState;
 use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -253,6 +254,76 @@ pub fn modifier_operations(mods: Mods) -> [Operation; 4] {
     ]
 }
 
+/// Lock-key state of this computer's keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockKeys {
+    pub scroll: bool,
+    pub num: bool,
+    pub caps: bool,
+}
+
+/// Reads the lock lamps. `None` when the system exposes none, so the remote state is left alone.
+pub fn host_lock_keys() -> Option<LockKeys> {
+    lock_keys_from(std::path::Path::new("/sys/class/leds"))
+}
+
+fn lock_keys_from(leds: &std::path::Path) -> Option<LockKeys> {
+    let mut locks = LockKeys::default();
+    let mut found = false;
+    for entry in std::fs::read_dir(leds).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let lamp = if name.ends_with("::capslock") {
+            &mut locks.caps
+        } else if name.ends_with("::numlock") {
+            &mut locks.num
+        } else if name.ends_with("::scrolllock") {
+            &mut locks.scroll
+        } else {
+            continue;
+        };
+        if let Ok(value) = std::fs::read_to_string(entry.path().join("brightness")) {
+            found = true;
+            // Any keyboard with the lamp lit counts.
+            *lamp |= value.trim() != "0";
+        }
+    }
+    found.then_some(locks)
+}
+
+/// Events that put a remote keyboard into a known state: tracked keys up, every modifier up
+/// (including ones we lost track of), lock keys matched, then the modifiers held right now.
+pub fn keyboard_reset(
+    database: &mut Database,
+    locks: Option<LockKeys>,
+    held: Mods,
+) -> smallvec::SmallVec<[FastPathInputEvent; 2]> {
+    // (extended, scancode) for both Shift, Ctrl, Alt and Windows keys.
+    const MODIFIERS: [(bool, u8); 8] = [
+        (false, 0x2A),
+        (false, 0x36),
+        (false, 0x1D),
+        (true, 0x1D),
+        (false, 0x38),
+        (true, 0x38),
+        (true, 0x5B),
+        (true, 0x5C),
+    ];
+    let mut events = database.release_all();
+    for (extended, code) in MODIFIERS {
+        let mut flags = KeyboardFlags::RELEASE;
+        if extended {
+            flags |= KeyboardFlags::EXTENDED;
+        }
+        events.push(FastPathInputEvent::KeyboardEvent(flags, code));
+    }
+    if let Some(locks) = locks {
+        events.push(ironrdp::input::synchronize_event(locks.scroll, locks.num, locks.caps, false));
+    }
+    events.extend(database.apply(modifier_operations(held)));
+    events
+}
+
 pub fn mouse_button(state: ElementState, button: winit::event::MouseButton) -> Option<Operation> {
     let mouse_button = match button {
         winit::event::MouseButton::Left => MouseButton::Left,
@@ -279,5 +350,48 @@ pub fn desktop_position(window: (u32, u32), desktop: (u16, u16), x: f64, y: f64)
     MousePosition {
         x: scale(x, window.0, desktop.0),
         y: scale(y, window.1, desktop.1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_reset_clears_stuck_keys_and_restores_held_modifiers() {
+        let mut database = Database::new();
+        database.apply([Operation::KeyPressed(Scancode::from_u8(false, 0x1E))]);
+        let held = Mods { shift: true, ..Mods::default() };
+        let locks = LockKeys { caps: true, ..LockKeys::default() };
+
+        let events: Vec<_> = keyboard_reset(&mut database, Some(locks), held).into_iter().collect();
+
+        let release = KeyboardFlags::RELEASE;
+        let released = |flags, code| {
+            events
+                .iter()
+                .position(|event| matches!(event, FastPathInputEvent::KeyboardEvent(f, c) if *f == flags && *c == code))
+        };
+        assert!(released(release, 0x1E).is_some(), "tracked key");
+        assert!(released(release, 0x1D).is_some(), "left ctrl, even though never tracked");
+        assert!(released(release | KeyboardFlags::EXTENDED, 0x1D).is_some(), "right ctrl");
+        let sync = events
+            .iter()
+            .position(|event| matches!(event, FastPathInputEvent::SyncEvent(_)))
+            .expect("lock sync");
+        let shift_down = released(KeyboardFlags::empty(), 0x2A).expect("held shift pressed again");
+        assert!(released(release, 0x2A).expect("shift up") < sync && sync < shift_down);
+    }
+
+    #[test]
+    fn lock_keys_come_from_any_keyboard_lamp() {
+        let root = std::env::temp_dir().join(format!("linuxrdp-leds-{}", std::process::id()));
+        for (name, value) in [("input1::capslock", "0"), ("input2::capslock", "1"), ("input1::numlock", "0")] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("brightness"), value).unwrap();
+        }
+        let locks = lock_keys_from(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(locks, Some(LockKeys { caps: true, num: false, scroll: false }));
     }
 }

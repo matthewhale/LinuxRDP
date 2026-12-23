@@ -13,7 +13,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::clipboard_hub::ClipboardHub;
 use crate::display::{DisplaySettings, QualityPreset};
-use crate::keys::Database;
+use crate::keys::{self, Database};
 use crate::store::{SavedConnection, Store};
 
 pub enum SessionNotice {
@@ -46,6 +46,8 @@ pub struct Session {
     pub suppressed: bool,
     /// Set once setup / browser sign-in completes and the RDP handshake begins.
     pub handshake_started: Option<Instant>,
+    /// Set when the RDP session reports Connected, even if the first desktop frame is still missing.
+    pub connected_at: Option<Instant>,
     pub last_rx_bytes: u64,
     pub last_rx_at: Instant,
     pub stream_mbps: f64,
@@ -125,6 +127,7 @@ pub fn start(
         failed: false,
         suppressed: false,
         handshake_started: None,
+        connected_at: None,
         last_rx_bytes: 0,
         last_rx_at: Instant::now(),
         stream_mbps: 0.0,
@@ -441,6 +444,19 @@ pub fn send_fast_path(session: &mut Session, operations: impl IntoIterator<Item 
     if !events.is_empty() {
         permit.send(RdpInputEvent::FastPath(events));
     }
+    true
+}
+
+/// Resynchronizes the remote keyboard when a session takes the keys. Returns `false` when the
+/// input queue is full, so the caller tries again.
+pub fn reset_keyboard(session: &mut Session, locks: Option<keys::LockKeys>, held: keys::Mods) -> bool {
+    let Some(input) = &session.input else {
+        return false;
+    };
+    let Ok(permit) = input.try_reserve() else {
+        return false;
+    };
+    permit.send(RdpInputEvent::FastPath(keys::keyboard_reset(&mut session.keys, locks, held)));
     true
 }
 

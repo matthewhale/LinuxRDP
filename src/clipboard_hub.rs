@@ -94,6 +94,7 @@ enum FormatWaiter {
         generation: u64,
         format: ClipboardFormatId,
     },
+    LocalWaiter(mpsc::Sender<Option<Vec<u8>>>),
 }
 
 struct PendingFormatFetch {
@@ -544,7 +545,8 @@ impl ClipboardHub {
             .any(|f| f.id() == ClipboardFormatId::CF_DIB);
         let has_image = has_dibv5 || has_dib;
 
-        if file_group_id.is_none() && !has_text && !has_image {
+        let has_png_format = named_format_id(available_formats, "PNG").is_some();
+        if file_group_id.is_none() && !has_text && !has_image && !has_png_format {
             tracing::debug!(session_id, "Remote copy had no text/image/file formats");
             return;
         }
@@ -580,6 +582,13 @@ impl ClipboardHub {
         }
 
         // Plain text and/or image copy: broadcast to sibling RDP windows & offer on OS clipboard.
+        tracing::info!(
+            session_id,
+            generation,
+            has_text,
+            has_image = has_image || has_png_format,
+            "Remote text/image copy detected"
+        );
         self.broadcast_current_owner(Some(session_id));
 
         if let Some(os) = &self.inner.os {
@@ -589,7 +598,7 @@ impl ClipboardHub {
                     mimes.push(MIME_TEXT.to_owned());
                     mimes.push(MIME_TEXT_PLAIN.to_owned());
                 }
-                if has_image {
+                if has_image || has_png_format {
                     mimes.push(MIME_PNG.to_owned());
                 }
                 if !mimes.is_empty() {
@@ -603,6 +612,8 @@ impl ClipboardHub {
                 // macOS NSPasteboard eager sync for text/image.
                 let fmt = if has_text {
                     ClipboardFormatId::CF_UNICODETEXT
+                } else if let Some(png_id) = named_format_id(available_formats, "PNG") {
+                    png_id
                 } else if has_dibv5 {
                     ClipboardFormatId::CF_DIBV5
                 } else {
@@ -627,7 +638,7 @@ impl ClipboardHub {
         files: &[FileDescriptor],
         clip_data_id: Option<u32>,
     ) {
-        let (generation, total_bytes) = {
+        let generation = {
             let mut state = self.lock();
             let Some(fetch_idx) = state
                 .pending_file_list_fetches
@@ -662,11 +673,80 @@ impl ClipboardHub {
             }
             *stored_files = files.to_vec();
             *stored_lock = clip_data_id;
-            let total: u64 = files
-                .iter()
-                .filter_map(|f| f.file_size)
-                .fold(0u64, u64::saturating_add);
-            (*generation, total)
+            *generation
+        };
+
+        // Virtual clipboard files, especially images from Snipping Tool / browsers, often
+        // advertise size 0. Publishing that descriptor makes every paste target create an
+        // empty file. Resolve the real SIZE on a worker so this CLIPRDR thread can still
+        // receive the responses.
+        if files.iter().any(file_needs_size_query) {
+            tracing::info!(
+                session_id,
+                generation,
+                file_count = files.len(),
+                "Remote file list has unknown sizes; querying SIZE before paste"
+            );
+            let hub = self.clone();
+            let files_owned = files.to_vec();
+            let _ = std::thread::Builder::new()
+                .name("linuxrdp-clip-size".into())
+                .spawn(move || {
+                    let resolved = hub.resolve_remote_file_sizes(
+                        session_id,
+                        generation,
+                        files_owned,
+                        clip_data_id,
+                    );
+                    hub.publish_remote_file_list(session_id, generation, resolved, clip_data_id);
+                });
+            return;
+        }
+
+        self.publish_remote_file_list(session_id, generation, files.to_vec(), clip_data_id);
+    }
+
+    fn publish_remote_file_list(
+        &self,
+        session_id: u64,
+        generation: u64,
+        files: Vec<FileDescriptor>,
+        clip_data_id: Option<u32>,
+    ) {
+        {
+            let mut state = self.lock();
+            let Owner::Remote {
+                session_id: owner_id,
+                generation: owner_generation,
+                files: stored_files,
+                clip_data_id: stored_lock,
+                ..
+            } = &mut state.owner
+            else {
+                return;
+            };
+            if *owner_id != session_id || *owner_generation != generation {
+                return;
+            }
+            *stored_files = files.clone();
+            *stored_lock = clip_data_id;
+        }
+
+        let total_bytes: u64 = files
+            .iter()
+            .filter_map(|f| f.file_size)
+            .fold(0u64, u64::saturating_add);
+        let (has_text, has_image) = {
+            let state = self.lock();
+            match &state.owner {
+                Owner::Remote { formats, .. } => (
+                    formats
+                        .iter()
+                        .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT),
+                    remote_formats_have_image(formats),
+                ),
+                _ => (false, false),
+            }
         };
 
         tracing::info!(
@@ -682,10 +762,18 @@ impl ClipboardHub {
         self.broadcast_current_owner(Some(session_id));
 
         // 2. Offer on the host OS clipboard (delayed rendering on Linux; eager staging on macOS
-        //    if within MAC_EAGER_STAGE_MAX_BYTES).
+        //    if within MAC_EAGER_STAGE_MAX_BYTES). Also advertise PNG when the remote copy
+        //    included an image, so pasting into a folder is not the only path.
         if let Some(os) = &self.inner.os {
             if os.supports_delayed_render() {
-                let mimes = vec![MIME_GNOME_FILES.to_owned(), MIME_URI_LIST.to_owned()];
+                let mut mimes = vec![MIME_GNOME_FILES.to_owned(), MIME_URI_LIST.to_owned()];
+                if has_text {
+                    mimes.push(MIME_TEXT.to_owned());
+                    mimes.push(MIME_TEXT_PLAIN.to_owned());
+                }
+                if has_image {
+                    mimes.push(MIME_PNG.to_owned());
+                }
                 if let Err(error) = os.offer(&mimes, generation) {
                     tracing::warn!(%error, "Could not advertise remote files on Linux clipboard");
                 } else {
@@ -693,7 +781,7 @@ impl ClipboardHub {
                 }
             } else if !files.is_empty() && total_bytes <= MAC_EAGER_STAGE_MAX_BYTES {
                 let hub = self.clone();
-                let files_owned = files.to_vec();
+                let files_owned = files.clone();
                 let _ = std::thread::Builder::new()
                     .name("linuxrdp-clip-mac-stage".into())
                     .spawn(move || {
@@ -713,6 +801,65 @@ impl ClipboardHub {
                     });
             }
         }
+    }
+
+    fn resolve_remote_file_sizes(
+        &self,
+        session_id: u64,
+        generation: u64,
+        mut files: Vec<FileDescriptor>,
+        clip_data_id: Option<u32>,
+    ) -> Vec<FileDescriptor> {
+        for (idx, desc) in files.iter_mut().enumerate() {
+            if !file_needs_size_query(desc) {
+                continue;
+            }
+            let still_current = matches!(
+                &self.lock().owner,
+                Owner::Remote { session_id: sid, generation: g, .. }
+                    if *sid == session_id && *g == generation
+            );
+            if !still_current {
+                return files;
+            }
+            match self.request_remote_file_chunk(
+                session_id,
+                i32::try_from(idx).unwrap_or(i32::MAX),
+                FileContentsFlags::SIZE,
+                0,
+                8,
+                clip_data_id,
+            ) {
+                Ok(bytes) => {
+                    if let Some(size) = parse_size_response(&bytes) {
+                        desc.file_size = Some(size);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(idx, %error, "Could not query remote clipboard file size");
+                }
+            }
+        }
+
+        if files.len() == 1 && file_needs_size_query(&files[0]) {
+            if let Some(png) = self.fetch_remote_image_png(session_id, generation) {
+                files[0].file_size = Some(png.len() as u64);
+                if let Ok(path) = self.stage_image_png(generation, &files[0], &png) {
+                    let mut state = self.lock();
+                    if let Owner::Remote {
+                        generation: g,
+                        staged_roots,
+                        ..
+                    } = &mut state.owner
+                    {
+                        if *g == generation {
+                            *staged_roots = Some(vec![path]);
+                        }
+                    }
+                }
+            }
+        }
+        files
     }
 
     fn on_format_data_request(&self, target_session: u64, request: FormatDataRequest) {
@@ -831,6 +978,8 @@ impl ClipboardHub {
                         .remove(idx)
                         .expect("pending file list fetch");
                     tracing::warn!(session_id, generation, "Remote file list fetch failed");
+                    drop(state);
+                    self.fallback_remote_file_list_to_simple_formats(session_id, generation);
                     return;
                 }
             }
@@ -883,8 +1032,11 @@ impl ClipboardHub {
                     }
                     let decoded = raw_data
                         .as_deref()
-                        .and_then(|bytes| decode_rdp_format_for_os(format, bytes));
-                    request.finish(decoded);
+                        .and_then(|bytes| decode_remote_format_for_os(format, bytes));
+                    if decoded.as_ref().is_none_or(|bytes| bytes.is_empty()) {
+                        tracing::warn!(?format, "Remote clipboard image/text decode produced no data");
+                    }
+                    request.finish(decoded.filter(|bytes| !bytes.is_empty()));
                 }
                 FormatWaiter::EagerOs { generation, format } => {
                     let still_current = matches!(
@@ -903,14 +1055,16 @@ impl ClipboardHub {
                                     }
                                 }
                             }
-                            ClipboardFormatId::CF_DIB | ClipboardFormatId::CF_DIBV5 => {
-                                if let Some(png) = decode_rdp_format_for_os(format, bytes) {
+                            _ => {
+                                if let Some(png) = decode_remote_image_bytes(format, bytes, None) {
                                     let _ = os.write_eager(EagerOsContent::Png(png));
                                 }
                             }
-                            _ => {}
                         }
                     }
+                }
+                FormatWaiter::LocalWaiter(tx) => {
+                    let _ = tx.send(raw_data.clone());
                 }
             }
         }
@@ -918,61 +1072,52 @@ impl ClipboardHub {
 
     fn on_file_contents_request(&self, target_session: u64, request: FileContentsRequest) {
         let req_stream_id = request.stream_id;
-        enum Dispatch {
-            Forward {
-                source_session: u64,
-                forwarded: FileContentsRequest,
-            },
-            /// Paste target asked past EOF; answer with an empty RANGE payload (protocol-legal).
-            EmptyRange,
-            ReadLocal(LocalReadJob),
-            Error,
-        }
 
         let dispatch = {
             let mut state = self.lock();
             match state.owner.clone() {
                 Owner::Remote {
                     session_id: source_session,
+                    generation,
                     clip_data_id,
                     files,
+                    staged_roots,
                     ..
                 } if (request.index as usize) < files.len() => {
-                    // Allow source_session == target_session so Explorer paste still works
-                    // if the RDP client accidentally became the Windows clipboard owner.
-                    // Windows paste clients often send fixed-size RANGE chunks that overshoot
-                    // EOF. IronRDP rejects those on the download path (`request_file_contents`),
-                    // so clamp to the known FileDescriptor size before bridging to the source.
-                    let target_stream_id = request.stream_id;
-                    match clamp_range_request(request, &files) {
-                        ClampOutcome::EmptyRange => Dispatch::EmptyRange,
-                        outcome => {
-                            let clamped = match outcome {
-                                ClampOutcome::Forward(req) | ClampOutcome::Unchanged(req) => req,
-                                ClampOutcome::EmptyRange => unreachable!(),
-                            };
-                            let hub_stream_id = state.next_stream_id;
-                            state.next_stream_id = state.next_stream_id.wrapping_add(1).max(1);
-                            state.file_streams.insert(
-                                hub_stream_id,
-                                PendingFileStream::ForwardToSession {
-                                    target_session,
-                                    target_stream_id,
+                    // A synthesized clipboard image is already on disk. Serve that instead of
+                    // forwarding RANGE requests to a virtual source file that reported size 0.
+                    if files.len() == 1 {
+                        if let Some(path) = staged_roots.as_ref().and_then(|roots| roots.first()) {
+                            FileContentsDispatch::ReadLocal(LocalReadJob {
+                                target_session,
+                                generation,
+                                index: 0,
+                                entry: LocalFileEntry {
+                                    path: path.clone(),
+                                    is_dir: false,
+                                    size: files[0].file_size.unwrap_or(0),
                                 },
-                            );
-                            let forwarded = FileContentsRequest {
-                                stream_id: hub_stream_id,
-                                index: clamped.index,
-                                flags: clamped.flags,
-                                position: clamped.position,
-                                requested_size: clamped.requested_size,
-                                data_id: clip_data_id,
-                            };
-                            Dispatch::Forward {
+                                request,
+                            })
+                        } else {
+                            forward_remote_file_request(
+                                &mut state,
                                 source_session,
-                                forwarded,
-                            }
+                                clip_data_id,
+                                &files,
+                                target_session,
+                                request,
+                            )
                         }
+                    } else {
+                        forward_remote_file_request(
+                            &mut state,
+                            source_session,
+                            clip_data_id,
+                            &files,
+                            target_session,
+                            request,
+                        )
                     }
                 }
                 Owner::Local {
@@ -980,7 +1125,7 @@ impl ClipboardHub {
                 } => {
                     let idx = request.index as usize;
                     if let Some(entry) = files.get(idx).cloned() {
-                        Dispatch::ReadLocal(LocalReadJob {
+                        FileContentsDispatch::ReadLocal(LocalReadJob {
                             target_session,
                             generation,
                             index: idx,
@@ -988,15 +1133,15 @@ impl ClipboardHub {
                             request,
                         })
                     } else {
-                        Dispatch::Error
+                        FileContentsDispatch::Error
                     }
                 }
-                _ => Dispatch::Error,
+                _ => FileContentsDispatch::Error,
             }
         };
 
         match dispatch {
-            Dispatch::Forward {
+            FileContentsDispatch::Forward {
                 source_session,
                 forwarded,
             } => {
@@ -1005,7 +1150,7 @@ impl ClipboardHub {
                     ClipboardMessage::SendFileContentsRequest(forwarded),
                 );
             }
-            Dispatch::EmptyRange => {
+            FileContentsDispatch::EmptyRange => {
                 self.send_to(
                     target_session,
                     ClipboardMessage::SendFileContentsResponse(
@@ -1013,7 +1158,7 @@ impl ClipboardHub {
                     ),
                 );
             }
-            Dispatch::ReadLocal(job) => {
+            FileContentsDispatch::ReadLocal(job) => {
                 if self.inner.local_reader_tx.send(job).is_err() {
                     self.send_to(
                         target_session,
@@ -1023,7 +1168,7 @@ impl ClipboardHub {
                     );
                 }
             }
-            Dispatch::Error => {
+            FileContentsDispatch::Error => {
                 self.send_to(
                     target_session,
                     ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_error(
@@ -1145,6 +1290,150 @@ impl ClipboardHub {
         self.broadcast_current_owner(None);
     }
 
+    fn fallback_remote_file_list_to_simple_formats(&self, session_id: u64, generation: u64) {
+        let formats = {
+            let mut state = self.lock();
+            let Owner::Remote {
+                session_id: owner_id,
+                generation: owner_generation,
+                formats,
+                files,
+                ..
+            } = &mut state.owner
+            else {
+                return;
+            };
+            if *owner_id != session_id || *owner_generation != generation {
+                return;
+            }
+            files.clear();
+            formats.clone()
+        };
+        if remote_formats_have_image(&formats)
+            || formats
+                .iter()
+                .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT)
+        {
+            tracing::info!(
+                session_id,
+                generation,
+                "Falling back to text/image clipboard after file list failure"
+            );
+            self.broadcast_current_owner(Some(session_id));
+            if let Some(os) = &self.inner.os {
+                if os.supports_delayed_render() {
+                    let mut mimes = Vec::new();
+                    if formats
+                        .iter()
+                        .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT)
+                    {
+                        mimes.push(MIME_TEXT.to_owned());
+                        mimes.push(MIME_TEXT_PLAIN.to_owned());
+                    }
+                    if remote_formats_have_image(&formats) {
+                        mimes.push(MIME_PNG.to_owned());
+                    }
+                    if !mimes.is_empty() {
+                        if os.offer(&mimes, generation).is_ok() {
+                            self.lock().os_offer_generation = Some(generation);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn fetch_remote_format_blocking(
+        &self,
+        session_id: u64,
+        generation: u64,
+        format: ClipboardFormatId,
+    ) -> Option<Vec<u8>> {
+        if let Owner::Remote {
+            generation: g,
+            cache,
+            ..
+        } = &self.lock().owner
+        {
+            if *g == generation {
+                if let Some(cached) = cache.get(&format) {
+                    return Some(cached.clone());
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        self.request_remote_format(
+            session_id,
+            generation,
+            format,
+            FormatWaiter::LocalWaiter(tx),
+        );
+        rx.recv_timeout(FORMAT_PASTE_TIMEOUT).ok().flatten()
+    }
+
+    fn fetch_remote_image_png(&self, session_id: u64, generation: u64) -> Option<Vec<u8>> {
+        let (formats, png_format) = {
+            let state = self.lock();
+            match &state.owner {
+                Owner::Remote {
+                    session_id: sid,
+                    generation: g,
+                    formats,
+                    ..
+                } if *sid == session_id && *g == generation => {
+                    (formats.clone(), named_format_id(formats, "PNG"))
+                }
+                _ => return None,
+            }
+        };
+        if let Some(png_id) = png_format {
+            if let Some(data) = self.fetch_remote_format_blocking(session_id, generation, png_id) {
+                if looks_like_png(&data) {
+                    return Some(data);
+                }
+            }
+        }
+        for format in [
+            ClipboardFormatId::CF_DIBV5,
+            ClipboardFormatId::CF_DIB,
+        ] {
+            if formats.iter().any(|f| f.id() == format) {
+                if let Some(data) = self.fetch_remote_format_blocking(session_id, generation, format)
+                {
+                    if let Some(png) = remote_dib_to_png(format, &data) {
+                        return Some(png);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn stage_image_png(
+        &self,
+        generation: u64,
+        desc: &FileDescriptor,
+        png: &[u8],
+    ) -> Result<PathBuf, String> {
+        let base_dir = staging_root_dir().join(format!("transfer-{generation}"));
+        fs::create_dir_all(&base_dir).map_err(|e| format!("create staging dir: {e}"))?;
+        let name = sanitize_descriptor_path(desc)
+            .and_then(|p| p.file_name().map(|n| n.to_os_string()))
+            .unwrap_or_else(|| "clipboard-image.png".into());
+        let mut dest = base_dir.join(name);
+        if dest.extension().is_none() {
+            dest.set_extension("png");
+        }
+        fs::write(&dest, png).map_err(|e| format!("write staged image: {e}"))?;
+        tracing::info!(
+            generation,
+            bytes = png.len(),
+            path = %dest.display(),
+            "Staged remote clipboard image as a local file"
+        );
+        Ok(dest)
+    }
+
     fn on_os_paste_request(&self, request: OsPasteRequest) {
         let mime = request.mime_type().to_owned();
         let req_gen = request.generation();
@@ -1172,14 +1461,22 @@ impl ClipboardHub {
                 return;
             }
             let has = |id| formats.iter().any(|f| f.id() == id);
+            let png_format = named_format_id(formats, "PNG");
             let fmt = if mime.split(';').next() == Some("text/plain")
                 && has(ClipboardFormatId::CF_UNICODETEXT)
             {
                 ClipboardFormatId::CF_UNICODETEXT
-            } else if mime == MIME_PNG && has(ClipboardFormatId::CF_DIBV5) {
-                ClipboardFormatId::CF_DIBV5
-            } else if mime == MIME_PNG && has(ClipboardFormatId::CF_DIB) {
-                ClipboardFormatId::CF_DIB
+            } else if mime == MIME_PNG {
+                if let Some(png_id) = png_format {
+                    png_id
+                } else if has(ClipboardFormatId::CF_DIBV5) {
+                    ClipboardFormatId::CF_DIBV5
+                } else if has(ClipboardFormatId::CF_DIB) {
+                    ClipboardFormatId::CF_DIB
+                } else {
+                    request.finish(None);
+                    return;
+                }
             } else {
                 request.finish(None);
                 return;
@@ -1188,7 +1485,7 @@ impl ClipboardHub {
         };
 
         if let Some(raw) = cached {
-            request.finish(decode_rdp_format_for_os(format, &raw));
+            request.finish(decode_remote_format_for_os(format, &raw));
             return;
         }
 
@@ -1359,15 +1656,30 @@ impl ClipboardHub {
                 8,
                 clip_data_id,
             )?;
-            let size = if size_bytes.len() == 8 {
-                u64::from_le_bytes(size_bytes[..8].try_into().unwrap())
-            } else {
-                desc.file_size.unwrap_or(0)
-            };
+            let mut size = parse_size_response(&size_bytes).or(desc.file_size.filter(|s| *s > 0));
+            if size.unwrap_or(0) == 0 {
+                if files.len() == 1 {
+                    if let Some(png) = self.fetch_remote_image_png(source_session, generation) {
+                        fs::write(&dest, &png)
+                            .map_err(|e| format!("write staged image {:?}: {e}", dest))?;
+                        continue;
+                    }
+                }
+                // Unknown size: keep requesting RANGE until the source returns a short chunk.
+                size = None;
+            }
             let mut out = File::create(&dest).map_err(|e| format!("create {:?}: {e}", dest))?;
             let mut offset = 0u64;
-            while offset < size {
-                let want = (size - offset).min(u64::from(STAGE_CHUNK_BYTES)) as u32;
+            loop {
+                if let Some(known) = size {
+                    if offset >= known {
+                        break;
+                    }
+                }
+                let want = match size {
+                    Some(known) => (known - offset).min(u64::from(STAGE_CHUNK_BYTES)) as u32,
+                    None => STAGE_CHUNK_BYTES,
+                };
                 let chunk = self.request_remote_file_chunk(
                     source_session,
                     i32::try_from(idx).map_err(|_| "file index overflow")?,
@@ -1382,6 +1694,12 @@ impl ClipboardHub {
                 out.write_all(&chunk)
                     .map_err(|e| format!("write {:?}: {e}", dest))?;
                 offset += chunk.len() as u64;
+                if chunk.len() < want as usize {
+                    break;
+                }
+            }
+            if offset == 0 {
+                tracing::warn!(?dest, "Remote clipboard file staged with zero bytes");
             }
             out.flush().map_err(|e| format!("flush {:?}: {e}", dest))?;
         }
@@ -1581,6 +1899,76 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 // ── Helpers: formats, URIs, recursive directory walk, path sanitization ────
+
+fn named_format_id(formats: &[ClipboardFormat], name: &str) -> Option<ClipboardFormatId> {
+    formats.iter().find_map(|format| {
+        format.name().and_then(|format_name| {
+            format_name
+                .value()
+                .eq_ignore_ascii_case(name)
+                .then_some(format.id())
+        })
+    })
+}
+
+fn remote_formats_have_image(formats: &[ClipboardFormat]) -> bool {
+    named_format_id(formats, "PNG").is_some()
+        || formats.iter().any(|f| {
+            f.id() == ClipboardFormatId::CF_DIB || f.id() == ClipboardFormatId::CF_DIBV5
+        })
+}
+
+fn descriptor_is_dir(desc: &FileDescriptor) -> bool {
+    desc.attributes
+        .is_some_and(|a| a.contains(ClipboardFileAttributes::DIRECTORY))
+}
+
+fn file_needs_size_query(desc: &FileDescriptor) -> bool {
+    !descriptor_is_dir(desc) && desc.file_size.unwrap_or(0) == 0
+}
+
+fn parse_size_response(bytes: &[u8]) -> Option<u64> {
+    (bytes.len() == 8).then(|| u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+}
+
+fn looks_like_png(data: &[u8]) -> bool {
+    data.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'])
+}
+
+fn remote_dib_to_png(format: ClipboardFormatId, data: &[u8]) -> Option<Vec<u8>> {
+    let dib = if data.starts_with(b"BM") && data.len() > 14 {
+        &data[14..]
+    } else {
+        data
+    };
+    match format {
+        ClipboardFormatId::CF_DIBV5 => bitmap::dibv5_to_png(dib)
+            .ok()
+            .or_else(|| bitmap::dib_to_png(dib).ok()),
+        _ => bitmap::dib_to_png(dib)
+            .ok()
+            .or_else(|| bitmap::dibv5_to_png(dib).ok()),
+    }
+}
+
+fn decode_remote_image_bytes(
+    format: ClipboardFormatId,
+    data: &[u8],
+    _png_format: Option<ClipboardFormatId>,
+) -> Option<Vec<u8>> {
+    if looks_like_png(data) {
+        return Some(data.to_vec());
+    }
+    remote_dib_to_png(format, data)
+}
+
+fn decode_remote_format_for_os(format: ClipboardFormatId, data: &[u8]) -> Option<Vec<u8>> {
+    if format == ClipboardFormatId::CF_UNICODETEXT {
+        decode_rdp_format_for_os(format, data)
+    } else {
+        decode_remote_image_bytes(format, data, None)
+    }
+}
 
 fn filter_simple_formats(formats: &[ClipboardFormat]) -> Vec<ClipboardFormat> {
     let mut out = Vec::new();
@@ -1891,6 +2279,62 @@ fn cleanup_old_staging_dirs() {
     }
 }
 
+enum FileContentsDispatch {
+    Forward {
+        source_session: u64,
+        forwarded: FileContentsRequest,
+    },
+    /// Paste target asked past EOF; answer with an empty RANGE payload (protocol-legal).
+    EmptyRange,
+    ReadLocal(LocalReadJob),
+    Error,
+}
+
+fn forward_remote_file_request(
+    state: &mut HubState,
+    source_session: u64,
+    clip_data_id: Option<u32>,
+    files: &[FileDescriptor],
+    target_session: u64,
+    request: FileContentsRequest,
+) -> FileContentsDispatch {
+    // Allow source_session == target_session so Explorer paste still works
+    // if the RDP client accidentally became the Windows clipboard owner.
+    // Windows paste clients often send fixed-size RANGE chunks that overshoot
+    // EOF. IronRDP rejects those on the download path (`request_file_contents`),
+    // so clamp to the known FileDescriptor size before bridging to the source.
+    let target_stream_id = request.stream_id;
+    match clamp_range_request(request, files) {
+        ClampOutcome::EmptyRange => FileContentsDispatch::EmptyRange,
+        outcome => {
+            let clamped = match outcome {
+                ClampOutcome::Forward(req) | ClampOutcome::Unchanged(req) => req,
+                ClampOutcome::EmptyRange => unreachable!(),
+            };
+            let hub_stream_id = state.next_stream_id;
+            state.next_stream_id = state.next_stream_id.wrapping_add(1).max(1);
+            state.file_streams.insert(
+                hub_stream_id,
+                PendingFileStream::ForwardToSession {
+                    target_session,
+                    target_stream_id,
+                },
+            );
+            FileContentsDispatch::Forward {
+                source_session,
+                forwarded: FileContentsRequest {
+                    stream_id: hub_stream_id,
+                    index: clamped.index,
+                    flags: clamped.flags,
+                    position: clamped.position,
+                    requested_size: clamped.requested_size,
+                    data_id: clip_data_id,
+                },
+            }
+        }
+    }
+}
+
 enum ClampOutcome {
     /// RANGE was shrunk so position+size stays within FileDescriptor.file_size.
     Forward(FileContentsRequest),
@@ -1910,6 +2354,10 @@ fn clamp_range_request(request: FileContentsRequest, files: &[FileDescriptor]) -
     let Some(file_size) = files.get(idx).and_then(|f| f.file_size) else {
         return ClampOutcome::Unchanged(request);
     };
+    // Size 0 usually means "unknown" for virtual clipboard files, not an empty file.
+    if file_size == 0 {
+        return ClampOutcome::Unchanged(request);
+    }
     if request.position >= file_size {
         return ClampOutcome::EmptyRange;
     }
@@ -2051,5 +2499,44 @@ mod tests {
             clamp_range_request(size_req, &files),
             ClampOutcome::Unchanged(_)
         ));
+    }
+
+    #[test]
+    fn unknown_or_zero_file_size_does_not_clamp_range_to_empty() {
+        let files = vec![FileDescriptor::new("image.png").with_file_size(0)];
+        let request = FileContentsRequest {
+            stream_id: 9,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 0,
+            requested_size: 4096,
+            data_id: None,
+        };
+        assert!(matches!(
+            clamp_range_request(request, &files),
+            ClampOutcome::Unchanged(_)
+        ));
+        assert!(file_needs_size_query(&files[0]));
+    }
+
+    #[test]
+    fn png_and_bmp_wrapped_dib_are_recognized() {
+        assert!(looks_like_png(&[
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 1
+        ]));
+        assert!(!looks_like_png(b"BM"));
+        // 1x1 PNG.
+        let png = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dib = ironrdp_cliprdr_format::bitmap::png_to_cf_dib(&png).unwrap();
+        let mut bmp = b"BM............".to_vec();
+        bmp.extend_from_slice(&dib);
+        let converted = remote_dib_to_png(ClipboardFormatId::CF_DIB, &bmp).unwrap();
+        assert!(looks_like_png(&converted));
     }
 }
